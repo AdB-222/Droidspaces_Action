@@ -60,6 +60,70 @@ prepare_defconfig() {
 			CONFIG_LTO_CLANG_THIN=n CONFIG_THINLTO=n CONFIG_LTO_NONE=y
 	fi
 
+	# FIX 2026-12-08: sdm670_defconfig leaves LITTLE/BIG_CPU_MASK unset and
+	# the Kconfig symbols have no default, so silentoldconfig prompts for
+	# them and aborts on a non-tty stdin (build died at
+	# "LITTLE_CPU_MASK (NEW) aborted!"). SDM670 = 2 big (CPUs 6-7) + 6 little
+	# (CPUs 0-5); values copied from this tree's own ALYNX_RMX1971_defconfig
+	# (63 = 0b00111111, 192 = 0b11000000). `make olddefconfig` alone cannot
+	# fix this -- it leaves default-less int symbols empty.
+	kconf_set_many "$DEFCONFIG_PATH" \
+		CONFIG_LITTLE_CPU_MASK=63 CONFIG_BIG_CPU_MASK=192
+
+	# FIX 2026-12-08: kernel/sysctl.c includes <net/tcp.h> only
+	# #ifdef CONFIG_PRODUCT_REALME_SDM710, but proc_do_print_tcpinfo()
+	# uses tcp_hashinfo unconditionally. sdm670_defconfig lacks the
+	# Realme product symbols, so the include is skipped and the build
+	# dies with "use of undeclared identifier 'tcp_hashinfo'".
+	# Set them as in this tree's own ALYNX_RMX1971_defconfig
+	# (PRODUCT_REALME=y, SDM710=y, RMX1971=y selects SDM710).
+	kconf_set_many "$DEFCONFIG_PATH" \
+		CONFIG_PRODUCT_REALME=y CONFIG_PRODUCT_REALME_SDM710=y \
+		CONFIG_PRODUCT_REALME_RMX1971=y
+
+	# FIX 2026-12-08: sdm670_defconfig enables CONFIG_SCHED_WALT=y, but
+	# this tree's WALT trace events reference struct members that do
+	# not exist (walt_sched_stats.pred_demands_sum is only
+	# pred_demands_sum_scaled; the sched_load_avg trace entry has no
+	# util_avg_walt field). The tree's own ALYNX_RMX1971_defconfig
+	# leaves SCHED_WALT off, so disable it to match.
+	kconf_set_many "$DEFCONFIG_PATH" \
+		CONFIG_SCHED_WALT=n
+
+	# FIX 2026-12-08: kernel/cpuset.c defines struct cs_target only
+	# #ifdef CONFIG_CPUSET_ASSIST, but cpuset_write_resmask_assist()
+	# takes it as a parameter unconditionally. sdm670_defconfig lacks
+	# CPUSET_ASSIST (and its CPUSET_* mask strings), so the build dies
+	# with "variable has incomplete type 'struct cs_target'".
+	# Set them as in this tree's own ALYNX_RMX1971_defconfig.
+	kconf_set_many "$DEFCONFIG_PATH" \
+		CONFIG_CPUSET_ASSIST=y \
+		CONFIG_CPUSET_AUDIO_APP=\"0-3\" CONFIG_CPUSET_BG=\"0-1\" \
+		CONFIG_CPUSET_CAMERA=\"0-3,6-7\" CONFIG_CPUSET_FG=\"0-3,6-7\" \
+		CONFIG_CPUSET_RESTRICTED=\"0-3\" CONFIG_CPUSET_SYSTEM_BG=\"0-3\" \
+		CONFIG_CPUSET_TOP_APP=\"0-7\"
+
+	# FIX 2026-12-08: sdm670_defconfig enables CONFIG_NFC_NQ=y, but the
+	# tree's drivers/nfc/Makefile has a typo -- "nq-nci.o/" with a trailing
+	# slash -- so Kbuild treats the single file nq-nci.c as a directory and
+	# the build dies in scripts/Makefile.modbuiltin ("No rule to make target
+	# '../drivers/nfc/nq-nci.o/Makefile'"). The tree's own
+	# ALYNX_RMX1971_defconfig leaves NFC_NQ off, and RMX1851 has no NFC
+	# hardware, so disable it to match stock instead of patching the tree.
+	kconf_set_many "$DEFCONFIG_PATH" \
+		CONFIG_NFC_NQ=n
+
+	# FIX 2026-12-08: the tree's vendor code gates its #includes on
+	# CONFIG_PRODUCT_REALME_SDM710 (e.g. kernel/sysctl.c includes
+	# <net/tcp.h> only under it) but leaves the code that uses those
+	# declarations compiled unconditionally -- the #ifdef around
+	# proc_do_print_tcpinfo is commented out, so the build dies with
+	# "use of undeclared identifier 'tcp_hashinfo'". The tree's own
+	# ALYNX_RMX1971_defconfig sets this symbol (it is the product gate
+	# for this Realme/OPPO vendor tree); sdm670_defconfig does not.
+	kconf_set_many "$DEFCONFIG_PATH" \
+		CONFIG_PRODUCT_REALME_SDM710=y
+
 	is_true "${DISABLE_CC_WERROR:-false}" && kconf_disable "$DEFCONFIG_PATH" CONFIG_CC_WERROR
 
 	# Free-form extras: one CONFIG_x=y per line, or space separated.
@@ -149,7 +213,7 @@ build_kernel() {
 			info "make ${args} ${stockconfig}"
 			git show HEAD:"arch/${ARCH}/configs/${KERNEL_CONFIG}" > "${kernel_stockconfig}"
 			# shellcheck disable=SC2086
-			make -j"$(nproc --all)" CC=clang $args "${stockconfig}" \
+			make -j2 CC=clang $args "${stockconfig}" \
 				|| die "stockconfig generation failed"
 			mv -v "${OUT}/.config" "${kernel_stockconfig}"
 		fi
@@ -158,12 +222,27 @@ build_kernel() {
 	fi
 	info "make ${args} ${KERNEL_CONFIG}"
 	# shellcheck disable=SC2086
-	make -j"$(nproc --all)" CC=clang $args "${KERNEL_CONFIG}" \
+	make -j2 CC=clang $args "${KERNEL_CONFIG}" \
 		|| die "defconfig generation failed"
+
+	# Resolve every new symbol (KSU/SUSFS, CPU masks, ...) to its default
+	# non-interactively, so the full build's silentoldconfig never prompts
+	# on a non-tty stdin. The CPU masks above are set explicitly in the
+	# defconfig because they have no Kconfig default and olddefconfig alone
+	# leaves them empty.
+	info "make ${args} olddefconfig"
+	# shellcheck disable=SC2086
+	make -j2 CC=clang $args olddefconfig </dev/null \
+		|| die "olddefconfig failed"
+	grep -q '^CONFIG_LITTLE_CPU_MASK=[0-9]' "${OUT}/.config" \
+		|| die "LITTLE_CPU_MASK still unset after olddefconfig"
+	grep -q '^CONFIG_BIG_CPU_MASK=[0-9]' "${OUT}/.config" \
+		|| die "BIG_CPU_MASK still unset after olddefconfig"
+	info "CPU masks resolved: $(grep -E '^CONFIG_(LITTLE|BIG)_CPU_MASK=' "${OUT}/.config" | tr '\n' ' ')"
 
 	info "make ${args}"
 	# shellcheck disable=SC2086
-	make -j"$(nproc --all)" CC="$cc" $args \
+	make -j2 CC="$cc" $args \
 		|| die "kernel build failed"
 
 	endgroup
