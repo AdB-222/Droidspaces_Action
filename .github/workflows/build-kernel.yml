@@ -171,6 +171,12 @@ jobs:
       - name: Fetch kernel source
         run: bash scripts/source.sh
 
+      - name: Pre-clone SukiSU-Nova (builtin)
+        run: |
+          rm -rf "$WORKSPACE/KernelSU"
+          git clone -q --depth=1 -b builtin https://github.com/SukiSU-Nova/SukiSU-Nova "$WORKSPACE/KernelSU"
+          grep -rqs 'config KSU_SUSFS' "$WORKSPACE/KernelSU/kernel/Kconfig" || { echo "Nova builtin has no CONFIG_KSU_SUSFS"; exit 1; }
+
       - name: Install KernelSU
         if: env.KSU_VARIANT != 'none'
         run: bash scripts/kernelsu.sh
